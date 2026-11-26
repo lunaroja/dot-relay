@@ -1,10 +1,11 @@
-"""Bound reply queries and verify the result belongs to the enrolled Dot conversation."""
+"""Bound reply lookups to the enrolled conversation and the sent message."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 MAX_REPLY_SECONDS = 90
+MESSAGE_LIMIT = 8
 
 
 class TurnDenied(ValueError):
@@ -24,156 +25,88 @@ class DotConversation:
         if not self.chat_id or not self.sender_id or self.sender_id in {"me", "unknown"}:
             raise ValueError("The Dot conversation and sender must be pinned")
 
-    def query(self, *, receipt: str, sent_at: datetime, closes_at: datetime) -> dict:
-        if sent_at.tzinfo is None or closes_at.tzinfo is None:
+    def query(self, *, start: datetime, end: datetime) -> dict:
+        if start.tzinfo is None or end.tzinfo is None:
             raise ValueError("Use offset-aware timestamps")
-        if not timedelta(0) < closes_at - sent_at <= timedelta(seconds=MAX_REPLY_SECONDS):
+        if not timedelta(0) < end - start <= timedelta(seconds=MAX_REPLY_SECONDS):
             raise ValueError("Invalid reply window")
         return {
             "chatId": self.chat_id,
             "participants": [self.sender_id],
-            "start": sent_at.astimezone(timezone.utc).isoformat(),
-            "end": closes_at.astimezone(timezone.utc).isoformat(),
-            "query": self._marker(receipt),
-            "limit": 8,
+            "start": start.astimezone(timezone.utc).isoformat(),
+            "end": end.astimezone(timezone.utc).isoformat(),
+            "limit": MESSAGE_LIMIT,
             "attachments": False,
         }
 
-    def matching_reply(self, messages: list[dict], *, receipt: str, sent_at: datetime,
-                       closes_at: datetime) -> str | None:
-        if len(messages) > 3:
-            raise TurnDenied("Unexpected message result count")
-        self.query(receipt=receipt, sent_at=sent_at, closes_at=closes_at)
-        marker = self._marker(receipt)
-        matches = []
+    def outgoing_ids(self, messages, *, text, start, end) -> set[str]:
+        """Return exact outgoing matches, rejecting incomplete or invalid readback."""
+        if len(messages) >= MESSAGE_LIMIT:
+            raise TurnDenied("Outgoing message lookup reached its result limit")
+        identities = set()
         for message in messages:
-            if not isinstance(message, dict):
+            if not self._in_conversation(message, "me") or message.get("text") != text:
                 continue
-            sender = message.get("sender")
-            chat = message.get("isPartOf")
-            if not isinstance(sender, dict) or not isinstance(chat, dict):
+            received = self._message_time(message)
+            if received is None:
+                raise TurnDenied("Outgoing message has no usable timestamp")
+            if not start <= received < end:
                 continue
-            if sender.get("@id") != self.sender_id or chat.get("@id") != self.chat_id:
-                continue
-            text = message.get("text")
-            if not isinstance(text, str) or not text.startswith(marker):
-                continue
-            remainder = text[len(marker):]
-            if not remainder or remainder[0] not in " \r\n\t":
-                continue
+            identity = message.get("@id")
             try:
-                received = datetime.fromisoformat(message.get("createdAt", ""))
-            except (TypeError, ValueError):
-                continue
-            if received.tzinfo is None or not sent_at <= received < closes_at:
-                continue
-            if len(remainder) > 2500 or any(
-                not character.isprintable() and character not in "\r\n\t"
-                for character in remainder
-            ):
-                continue
-            reply = " ".join(remainder.split())
-            if reply:
-                matches.append(reply)
-        if len(matches) > 1:
-            raise TurnDenied("Ambiguous Dot reply")
-        return matches[0] if matches else None
-
-    @staticmethod
-    def _marker(receipt: str) -> str:
-        if len(receipt) not in {8, 43} or not receipt.isascii() or any(
-            not (char.isalnum() or char in "_-") for char in receipt
-        ):
-            raise ValueError("Invalid relay receipt")
-        return f"[v:{receipt}]" if len(receipt) == 8 else f"[Dot relay {receipt}]"
-
-    @staticmethod
-    def completion_marker(receipt: str) -> str:
-        DotConversation._marker(receipt)
-        return "∎" if len(receipt) == 8 else f"[Dot relay done {receipt}]"
-
-    def outgoing_thread_root(self, messages, *, prompt, sent_at, delivered_at):
-        """Resolve the exact tagged send, only when readback yields one UUID."""
-        if len(messages) >= 8:
-            return None
-        matches = set()
-        for message in messages:
-            if not isinstance(message, dict) or message.get("text") != prompt:
-                continue
-            if not self._in_conversation(message, "me"):
-                continue
-            try:
-                received = datetime.fromisoformat(message.get("createdAt", ""))
-                identity = message["@id"]
-                if received.tzinfo is None or not sent_at <= received < delivered_at:
-                    continue
-                if str(UUID(identity)).lower() != identity.lower():
-                    return None
-            except (AttributeError, KeyError, TypeError, ValueError):
-                return None
-            matches.add(identity)
-        return next(iter(matches)) if len(matches) == 1 else None
+                if str(UUID(identity)) != identity.lower():
+                    raise ValueError
+            except (AttributeError, TypeError, ValueError):
+                raise TurnDenied("Outgoing message has no usable ID") from None
+            identities.add(identity)
+        return identities
 
     def _in_conversation(self, message, expected_sender):
+        if not isinstance(message, dict):
+            return False
         sender, chat = message.get("sender"), message.get("isPartOf")
         return (isinstance(sender, dict) and sender.get("@id") == expected_sender
                 and isinstance(chat, dict) and chat.get("@id") == self.chat_id)
 
-    def matching_parts(self, messages: list[dict], *, receipt: str, sent_at: datetime,
-                       closes_at: datetime, thread_root=None, native_messages=()) -> list[tuple[str, str, bool]]:
-        """Return fresh, pinned parts established by their tag or exact native thread root."""
-        from hashlib import sha256
-        if len(messages) > 8 or len(native_messages) > 8:
+    @staticmethod
+    def _message_time(message):
+        try:
+            date = datetime.fromisoformat(message.get("createdAt", ""))
+        except (TypeError, ValueError):
+            return None
+        return date if date.tzinfo is not None else None
+
+    def matching_parts(self, messages, *, thread_root, start, end) -> list[tuple[str, str, bool]]:
+        """Return native reply parts in timestamp order, each tied to the same root."""
+        if len(messages) > MESSAGE_LIMIT:
             raise TurnDenied("Unexpected message result count")
-        self.query(receipt=receipt, sent_at=sent_at, closes_at=closes_at)
-        marker = self._marker(receipt)
-        done = self.completion_marker(receipt)
         parts = {}
-        for message, native in [(row, False) for row in messages] + [(row, True) for row in native_messages]:
-            if not isinstance(message, dict):
-                continue
+        for message in messages:
             if not self._in_conversation(message, self.sender_id):
                 continue
-            text = message.get("text")
-            if not isinstance(text, str):
+            root = message.get("threadRoot")
+            if not isinstance(root, dict) or root.get("@id") != thread_root:
                 continue
-            if native:
-                root = message.get("threadRoot")
-                if thread_root is None or not isinstance(root, dict) or root.get("@id") != thread_root:
-                    continue
-            if text.startswith(marker):
-                remainder = text[len(marker):]
-                if not remainder or remainder[0] not in " \r\n\t":
-                    continue
-            elif native:
-                remainder = text
-            else:
+            received = self._message_time(message)
+            if received is None or not start <= received < end:
                 continue
-            if not remainder or len(remainder) > 2700:
-                continue
-            if any(not c.isprintable() and c not in "\r\n\t" for c in remainder):
-                continue
-            try:
-                received = datetime.fromisoformat(message.get("createdAt", ""))
-            except (TypeError, ValueError):
-                continue
-            if received.tzinfo is None or not sent_at <= received < closes_at:
-                continue
-            remainder = remainder.strip()
-            complete = remainder.endswith(done)
-            if complete:
-                remainder = remainder[:-len(done)].strip()
-            if "[Dot relay" in remainder or "[v:" in remainder or len(remainder) > 2500:
-                continue
-            text = " ".join(remainder.split())
             identity = message.get("@id")
-            if not isinstance(identity, str) or not identity or len(identity) > 512:
-                if native:
-                    continue
-                identity = sha256((received.isoformat() + "\0" + text).encode()).hexdigest()
-            part = (received, text, complete)
+            if not isinstance(identity, str) or not identity or len(identity) > 512 or identity == thread_root:
+                continue
+            reply = message.get("text")
+            if not isinstance(reply, str) or len(reply) > 2700:
+                continue
+            if any(not c.isprintable() and c not in "\r\n\t" for c in reply):
+                continue
+            reply = reply.strip()
+            complete = reply.endswith("∎")
+            if complete:
+                reply = reply[:-1].strip()
+            if len(reply) > 2500:
+                continue
+            part = (received, " ".join(reply.split()), complete)
             if identity in parts and parts[identity] != part:
                 raise TurnDenied("Conflicting Dot message identity")
             parts[identity] = part
-        return [(identity, text, complete) for identity, (_, text, complete) in
+        return [(identity, reply, complete) for identity, (_, reply, complete) in
                 sorted(parts.items(), key=lambda item: (item[1][0], item[0]))]

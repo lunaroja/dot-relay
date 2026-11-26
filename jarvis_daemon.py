@@ -42,15 +42,13 @@ async def main():
     await verify_sender(conversation.chat_id)
     ort.disable_telemetry_events()
     neural = Kokoro(str(runtime / "kokoro-original-v1.0.onnx"), str(runtime / "voices-v1.0.bin"))
-    async with connect_reply_reader(credential) as (fetch, native_threads):
+    async with connect_reply_reader(credential) as fetch:
         while True:
-            await handle_connection(host, node, puck_key, neural, conversation, fetch, wake_ids,
-                                    native_threads=native_threads)
+            await handle_connection(host, node, puck_key, neural, conversation, fetch, wake_ids)
             await asyncio.sleep(3)
 
 
-async def handle_connection(host, node, key, neural, conversation, fetch, wake_ids=("hey_jarvis",),
-                            *, native_threads=False):
+async def handle_connection(host, node, key, neural, conversation, fetch, wake_ids=("hey_jarvis",)):
     lost = asyncio.Event()
     puck = APIClient(host, 6053, None, noise_psk=key, client_info="Dot Mac relay")
     unsubscribe = None
@@ -66,8 +64,7 @@ async def handle_connection(host, node, key, neural, conversation, fetch, wake_i
             raise ValueError("Encrypted peer is not the enrolled puck")
         speaker = PuckSpeaker(puck, f"ws://{host}:8928/sendspin", neural)
         receiver = WakeReceiver(
-            puck, DotTextRelay(conversation, send_message, fetch, speaker.speak,
-                               native_threads=native_threads),
+            puck, DotTextRelay(conversation, send_message, fetch, speaker.speak),
             wake_phrase=WAKE_PHRASES[wake_ids[0]],
             additional_wake_phrases=[WAKE_PHRASES[word] for word in wake_ids[1:]],
         )

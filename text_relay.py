@@ -3,26 +3,26 @@
 import asyncio
 import re
 from datetime import datetime, timedelta, timezone
-from secrets import token_urlsafe
 
-from messages_reply import MAX_REPLY_SECONDS, DotConversation, ReplyLookupError, TurnDenied
+from messages_reply import MAX_REPLY_SECONDS, MESSAGE_LIMIT, DotConversation, TurnDenied
+
+SEND_LOOKUP_SECONDS = 15
 
 
 class DotTextRelay:
     def __init__(self, conversation, send, fetch, speak, *, seconds=MAX_REPLY_SECONDS,
-                 followup_seconds=15, poll_seconds=1, native_threads=False):
+                 followup_seconds=15, poll_seconds=1):
         if not 0 < seconds <= MAX_REPLY_SECONDS:
-            raise ValueError(f"The reply window must be between 0 and {MAX_REPLY_SECONDS} seconds")
+            raise ValueError("Invalid reply window")
+        if not 0 < followup_seconds <= MAX_REPLY_SECONDS or not 0 < poll_seconds <= 5:
+            raise ValueError("Invalid follow-up timing")
         self.conversation: DotConversation = conversation
         self.send = send
         self.fetch = fetch
         self.speak = speak
         self.seconds = seconds
-        if not 0 < followup_seconds <= MAX_REPLY_SECONDS or not 0 < poll_seconds <= 5:
-            raise ValueError("Invalid follow-up timing")
         self.followup_seconds = followup_seconds
         self.poll_seconds = poll_seconds
-        self.native_threads = native_threads
         self._busy = False
 
     async def ask(self, text: str) -> None:
@@ -37,61 +37,55 @@ class DotTextRelay:
             self._busy = False
 
     async def _run_turn(self, text: str) -> None:
-        # A short correlation ID, not an authorization credential. Chat, sender
-        # and time bounds remain mandatory on every received part.
-        receipt = token_urlsafe(6)
-        marker = self.conversation._marker(receipt)
-        # Dot retains the standing voice protocol; history contains the question,
-        # not repeated style instructions or transport documentation.
-        prompt = f"{text} {marker}"
-        sent_at = datetime.now(timezone.utc).replace(microsecond=0)
-        closes_at = sent_at + timedelta(seconds=self.seconds)
+        # iMCP timestamps are reported at second precision. Snapshot existing
+        # matches in that same window before sending, including same-second rows.
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        end = start + timedelta(seconds=self.seconds)
+        readback_seconds = min(self.seconds, SEND_LOOKUP_SECONDS)
+        readback_end = start + timedelta(seconds=readback_seconds)
+        lookup = self.conversation.query(start=start, end=readback_end) | {"query": text}
         clock = asyncio.get_running_loop().time
-        started = clock()
-        deadline = started + self.seconds
-        stage = "send"
+        deadline = clock() + self.seconds
+        readback_deadline = clock() + readback_seconds
+
+        async def outgoing_ids(timeout):
+            rows = await asyncio.wait_for(self.fetch(lookup), timeout=timeout)
+            return self.conversation.outgoing_ids(rows, text=text, start=start, end=readback_end)
+
+        stage = "pre-send lookup"
         try:
-            await asyncio.wait_for(self.send(self.conversation.chat_id, prompt), timeout=max(0, deadline - clock()))
+            baseline = await outgoing_ids(readback_deadline - clock())
+            stage = "send"
+            before_send = clock()
+            await asyncio.wait_for(self.send(self.conversation.chat_id, text),
+                                   timeout=readback_deadline - clock())
             delivered = clock()
-            print(f"Dot timing: send={delivered - started:.2f}s", flush=True)
+            print(f"Dot timing: send={delivered - before_send:.2f}s", flush=True)
+            stage = "sent message lookup"
+            root = None
+            while readback_deadline > clock():
+                new_ids = (await outgoing_ids(readback_deadline - clock())) - baseline
+                if len(new_ids) > 1 or (root is not None and new_ids != {root}):
+                    raise TurnDenied("Ambiguous outgoing message")
+                if root is not None:
+                    break
+                root = next(iter(new_ids), None)
+                await asyncio.sleep(min(self.poll_seconds, max(0, readback_deadline - clock())))
+            else:
+                raise TimeoutError("No confirmed outgoing message in the send window")
+
             stage = "reply lookup"
-            bounds = {"receipt": receipt, "sent_at": sent_at, "closes_at": closes_at}
-            query = self.conversation.query(**bounds)
+            query = self.conversation.query(start=start, end=end) | {"threadRootId": root}
             seen = set()
             spoken_characters = 0
             last_answer = None
-            first_answer = True
-            native_threads = self.native_threads
-            sent_readback_end = min(closes_at, sent_at + timedelta(seconds=15))
-            while True:
-                remaining = deadline - clock()
-                if remaining <= 0:
-                    if last_answer is not None:
-                        return
-                    raise TimeoutError("No substantive Dot reply in the turn window")
-                rows = await asyncio.wait_for(self.fetch(query), timeout=remaining)
-                root = None
-                native_rows = []
-                if native_threads and deadline > clock():
-                    root = self.conversation.outgoing_thread_root(
-                        rows, prompt=prompt, sent_at=sent_at, delivered_at=sent_readback_end,
-                    )
-                    if root:
-                        native_query = {key: value for key, value in query.items() if key != "query"}
-                        native_query["threadRootId"] = root
-                        try:
-                            native_rows = await asyncio.wait_for(
-                                self.fetch(native_query), timeout=min(2, deadline - clock()),
-                            )
-                        except (ReplyLookupError, TimeoutError):
-                            native_threads = False
-                parts = self.conversation.matching_parts(
-                    rows, **bounds, thread_root=root, native_messages=native_rows,
-                )
+            while deadline > clock():
+                rows = await asyncio.wait_for(self.fetch(query), timeout=deadline - clock())
+                parts = self.conversation.matching_parts(rows, thread_root=root, start=start, end=end)
                 for identity, reply, complete in parts:
                     if identity in seen:
                         continue
-                    if len(seen) >= 8:
+                    if len(seen) >= MESSAGE_LIMIT:
                         raise TurnDenied("Too many Dot reply parts")
                     seen.add(identity)
                     progress = is_progress_message(reply)
@@ -99,21 +93,23 @@ class DotTextRelay:
                         spoken_characters += len(reply)
                         if spoken_characters > 2500:
                             raise TurnDenied("Dot reply exceeds turn limit")
-                        if first_answer:
+                        if last_answer is None:
+                            stage = "sent message confirmation"
+                            current = (await outgoing_ids(deadline - clock())) - baseline
+                            if current != {root}:
+                                raise TurnDenied("Ambiguous outgoing message")
                             print(f"Dot timing: reply_wait={clock() - delivered:.2f}s", flush=True)
-                            first_answer = False
                         stage = "playback"
                         await self.speak(reply)
                         stage = "reply lookup"
                         last_answer = clock()
-                    # A progress-only message cannot finish the turn, even if tagged done.
                     if complete and not progress and last_answer is not None:
                         return
-                # Older Dot replies may omit the completion tag. Keep listening for
-                # tagged continuations for a bounded quiet interval after playback.
                 if last_answer is not None and clock() - last_answer >= self.followup_seconds:
                     return
                 await asyncio.sleep(min(self.poll_seconds, max(0, deadline - clock())))
+            if last_answer is None:
+                raise TimeoutError("No substantive native Dot reply in the turn window")
         except (RuntimeError, TimeoutError, TurnDenied):
             print(f"Dot turn stopped during {stage}.", flush=True)
             raise

@@ -106,7 +106,8 @@ async def connect_reply_reader(credential: str):
                 tool = next((tool for tool in available.tools if tool.name == "messages_fetch"), None)
                 if tool is None:
                     raise RuntimeError("iMCP Messages permission is unavailable")
-                native_threads = "threadRootId" in tool.inputSchema.get("properties", {})
+                if "threadRootId" not in tool.inputSchema.get("properties", {}):
+                    raise ReplyLookupError("Use an iMCP build with native thread lookup")
 
                 async def fetch(args):
                     if not args.get("chatId") or not args.get("participants") or args.get("attachments"):
@@ -121,4 +122,4 @@ async def connect_reply_reader(credential: str):
                         raise RuntimeError("Unexpected reply result")
                     return body["hasPart"]
 
-                yield fetch, native_threads
+                yield fetch
