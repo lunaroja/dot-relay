@@ -1,0 +1,16 @@
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+enrollment.json
+.env
+.env.*
+*.1password
+*.log
+*.app/
+*.onnx
+voices-*.bin
+transcribe_pcm
+*.provisionprofile
+*.mobileprovision
