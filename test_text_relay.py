@@ -136,6 +136,36 @@ class DotTextRelayTest(unittest.IsolatedAsyncioTestCase):
         await self.relay(fetch, followup_seconds=.03).ask("Question?")
         self.assertEqual(self.playback, ["Answer."])
 
+    async def test_same_second_parts_use_reader_order_not_message_ids(self):
+        low = "00000000-0000-0000-0000-000000000000"
+        high = "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"
+        for first_id, final_id in ((high, low), (low, high)):
+            with self.subTest(first_id=first_id):
+                self.setUp()
+
+                async def fetch(args):
+                    if "threadRootId" not in args:
+                        return self.readback(args)
+                    # iMCP preserves the database's newest-first ordering even
+                    # when the serialized timestamps round to the same second.
+                    first = self.reply(args, first_id, "First part.")
+                    final = self.reply(args, final_id, "Final part. ∎")
+                    return [final, first, first]
+
+                await self.relay(fetch).ask("Question?")
+                self.assertEqual(self.playback, ["First part.", "Final part."])
+                self.assertEqual(len(self.outbound), 1)
+
+    async def test_completion_does_not_discard_other_parts_in_the_batch(self):
+        async def fetch(args):
+            if "threadRootId" not in args:
+                return self.readback(args)
+            return [self.reply(args, "later", "Another part.", offset=1),
+                    self.reply(args, "done", "Answer. ∎")]
+
+        await self.relay(fetch).ask("Question?")
+        self.assertEqual(self.playback, ["Answer.", "Another part."])
+
     async def test_playback_can_finish_after_reply_window(self):
         async def fetch(args):
             return [self.reply(args)] if "threadRootId" in args else self.readback(args)

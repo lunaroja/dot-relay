@@ -33,6 +33,11 @@ looks up replies to that exact native thread. If the sent message cannot be
 identified uniquely or Dot replies outside the thread, the puck stays silent.
 The relay sends the question only once.
 
+Reply batches use iMCP's newest-first fetch order to recover chronological
+order within a serialized second. Message IDs are used for deduplication,
+not ordering. A completion marker ends the turn after all accepted parts in
+that batch have been handled.
+
 ## Run the tests
 
 From the checkout, run `python -m unittest discover -p 'test_*.py'` in a virtual

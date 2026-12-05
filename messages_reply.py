@@ -81,7 +81,10 @@ class DotConversation:
         if len(messages) > MESSAGE_LIMIT:
             raise TurnDenied("Unexpected message result count")
         parts = {}
-        for message in messages:
+        # iMCP preserves Madrid's newest-first database order. Reverse it before
+        # the stable timestamp sort: createdAt loses subsecond precision, while
+        # UUIDs carry no chronological information.
+        for message in reversed(messages):
             if not self._in_conversation(message, self.sender_id):
                 continue
             root = message.get("threadRoot")
@@ -109,4 +112,4 @@ class DotConversation:
                 raise TurnDenied("Conflicting Dot message identity")
             parts[identity] = part
         return [(identity, reply, complete) for identity, (_, reply, complete) in
-                sorted(parts.items(), key=lambda item: (item[1][0], item[0]))]
+                sorted(parts.items(), key=lambda item: item[1][0])]

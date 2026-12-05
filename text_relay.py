@@ -82,6 +82,7 @@ class DotTextRelay:
             while deadline > clock():
                 rows = await asyncio.wait_for(self.fetch(query), timeout=deadline - clock())
                 parts = self.conversation.matching_parts(rows, thread_root=root, start=start, end=end)
+                batch_complete = False
                 for identity, reply, complete in parts:
                     if identity in seen:
                         continue
@@ -104,7 +105,9 @@ class DotTextRelay:
                         stage = "reply lookup"
                         last_answer = clock()
                     if complete and not progress and last_answer is not None:
-                        return
+                        batch_complete = True
+                if batch_complete:
+                    return
                 if last_answer is not None and clock() - last_answer >= self.followup_seconds:
                     return
                 await asyncio.sleep(min(self.poll_seconds, max(0, deadline - clock())))
