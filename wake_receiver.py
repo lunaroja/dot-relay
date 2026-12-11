@@ -15,6 +15,7 @@ from relay_paths import runtime_directory
 SAMPLE_RATE = 16_000
 MAX_CAPTURE_SECONDS = 12
 MAX_PCM_BYTES = SAMPLE_RATE * 2 * MAX_CAPTURE_SECONDS
+MAX_WAKE_PCM_BYTES = SAMPLE_RATE * 2 * 3
 VAD_FRAME_BYTES = SAMPLE_RATE * 2 * 30 // 1000
 MIN_CAPTURE_FRAMES = 60
 MIN_SPEECH_FRAMES = 8
@@ -82,6 +83,8 @@ class WakeReceiver:
         self._wake_secondary = bytearray()
         self._live_secondary = bytearray()
         self._wake_remaining = 0
+        self._wake_secondary_remaining = 0
+        self._has_secondary_wake = False
         self._wake_ready = asyncio.Event()
         self._verified = False
         self._aborted = False
@@ -92,15 +95,19 @@ class WakeReceiver:
         phrase = (wake_word or "").strip().casefold()
         if phrase not in self._wake_phrases:
             return None
+        primary = detection.audio_bytes if detection is not None else 0
+        secondary = detection.audio_bytes2 if detection is not None else 0
+        if any(length < 0 or length > MAX_WAKE_PCM_BYTES or length % 2
+               for length in (primary, secondary)):
+            return None
+        if phrase == "hey dot" and not primary:
+            return None
         if self._turn is not None:
             if phrase != "hey jarvis":
                 return None
             await self.stop(True)
         self._wake_phrase = phrase
         if self._wake_phrase == "hey dot":
-            if detection is None or not 0 < detection.audio_bytes <= SAMPLE_RATE * 2 * 3:
-                return None
-            self._wake_remaining = detection.audio_bytes
             self._wake_pcm.clear()
             self._wake_secondary.clear()
             self._live_secondary.clear()
@@ -108,7 +115,9 @@ class WakeReceiver:
             self._verified = False
         else:
             self._verified = True
-            self._wake_remaining = detection.audio_bytes if detection is not None else 0
+        self._wake_remaining = primary
+        self._wake_secondary_remaining = secondary
+        self._has_secondary_wake = bool(secondary)
         self._aborted = False
         self._use_secondary = False
         self._pcm = bytearray()
@@ -139,7 +148,7 @@ class WakeReceiver:
             primary_rms = (sum(value * value for value in primary_samples) / max(1, len(primary_samples))) ** .5 / 32768
             secondary_rms = (sum(value * value for value in secondary_samples) / max(1, len(secondary_samples))) ** .5 / 32768
             print(f"Dot wake levels: primary={primary_rms:.4f} secondary={secondary_rms:.4f}", flush=True)
-            if secondary_rms > primary_rms * 2 and secondary_rms < .4:
+            if self._has_secondary_wake and secondary_rms > primary_rms * 2 and secondary_rms < .4:
                 pcm = secondary
                 self._use_secondary = True
             text = await asyncio.wait_for(transcribe(pcm), timeout=2)
@@ -173,28 +182,30 @@ class WakeReceiver:
             if self._turn is task:
                 await self._reset_turn()
 
-    async def audio(self, frames, _secondary):
-        if self._wake_remaining:
-            count = min(len(frames), self._wake_remaining)
-            if self._wake_phrase == "hey dot":
-                self._wake_pcm.extend(frames[:count])
-            if _secondary is not None:
-                if self._wake_phrase == "hey dot":
-                    self._wake_secondary.extend(_secondary[:count])
-                _secondary = _secondary[count:]
-            self._wake_remaining -= count
-            frames = frames[count:]
-            if not self._wake_remaining:
-                self._wake_ready.set()
-            if not frames:
-                return
-        if self._pcm is not None and not self._ended.is_set() and len(frames) <= 8192 and len(frames) % 2 == 0:
-            available = MAX_PCM_BYTES - len(self._wake_pcm) - len(self._pcm)
-            self._pcm.extend(frames[:available])
-            if _secondary is not None:
-                self._live_secondary.extend(_secondary[:available])
-            if len(self._wake_pcm) + len(self._pcm) == MAX_PCM_BYTES or self._endpoint.finished(self._pcm):
-                self._ended.set()
+    def _append_channel(self, frames, remaining, wake, live):
+        if frames is None or len(frames) > 8192 or len(frames) % 2:
+            return remaining
+        count = min(len(frames), remaining)
+        if self._wake_phrase == "hey dot":
+            wake.extend(frames[:count])
+        available = MAX_PCM_BYTES - len(wake) - len(live)
+        live.extend(frames[count:count + available])
+        return remaining - count
+
+    async def audio(self, frames, secondary):
+        if self._pcm is None or self._ended.is_set():
+            return
+        self._wake_remaining = self._append_channel(
+            frames, self._wake_remaining, self._wake_pcm, self._pcm,
+        )
+        self._wake_secondary_remaining = self._append_channel(
+            secondary, self._wake_secondary_remaining, self._wake_secondary, self._live_secondary,
+        )
+        if self._wake_remaining or self._wake_secondary_remaining:
+            return
+        self._wake_ready.set()
+        if len(self._wake_pcm) + len(self._pcm) == MAX_PCM_BYTES or self._endpoint.finished(self._pcm):
+            self._ended.set()
 
     async def _finish_turn(self):
         clock = asyncio.get_running_loop().time
@@ -248,6 +259,7 @@ class WakeReceiver:
         self._wake_secondary.clear()
         self._live_secondary.clear()
         self._wake_remaining = 0
+        self._wake_secondary_remaining = 0
         if self._verification is not None:
             self._verification.cancel()
             await asyncio.gather(self._verification, return_exceptions=True)
