@@ -1,6 +1,7 @@
 """Synthesize in memory and speak on the enrolled encrypted Sendspin player."""
 
 import asyncio
+from contextlib import asynccontextmanager
 
 from aiosendspin.audio.format import AudioFormat
 from aiosendspin.models.types import ConnectionReason
@@ -37,6 +38,16 @@ class PuckSpeaker:
             await asyncio.gather(audio, return_exceptions=True)
 
     async def _play(self, audio: asyncio.Task[tuple[bytes, int]]) -> None:
+        async with self.open_stream() as push_pcm:
+            pcm, rate = await audio
+            size = rate * 2 // 5
+            for offset in range(0, len(pcm), size):
+                await push_pcm(pcm[offset:offset + size], AudioFormat(rate, 16, 1))
+                await asyncio.sleep(.2)
+            await asyncio.sleep(1.2)
+
+    @asynccontextmanager
+    async def open_stream(self):
         clock = asyncio.get_running_loop().time
         started = clock()
         token = await asyncio.wait_for(self.puck.sendspin_pairing_token(), timeout=5)
@@ -62,13 +73,14 @@ class PuckSpeaker:
             group = players[0].group
             stream = group.start_stream()
             print(f"Dot timing: speaker_setup={clock() - started:.2f}s", flush=True)
-            pcm, rate = await audio
-            size = rate * 2 // 5
-            for offset in range(0, len(pcm), size):
-                stream.prepare_audio(pcm[offset:offset + size], AudioFormat(rate, 16, 1))
-                await stream.commit_audio()
-                await asyncio.sleep(.2)
-            await asyncio.sleep(1.2)
+            async def push_pcm(pcm, fmt):
+                if players[0] not in server.connected_clients:
+                    raise RuntimeError("The enrolled speaker disconnected")
+                stream.prepare_audio(pcm, fmt)
+                scheduled = await stream.commit_audio()
+                return max(0, (scheduled - stream.now_us()) / 1_000_000)
+
+            yield push_pcm
         finally:
             if group is not None:
                 group.stop_stream()
